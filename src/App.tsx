@@ -1,10 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { Session } from '@supabase/supabase-js';
 import {
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Download,
   FileSpreadsheet,
   LayoutDashboard,
+  LogOut,
   Plus,
+  RefreshCw,
   RotateCcw,
   Tv,
   Upload,
@@ -12,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
 import { AccountsView } from './components/AccountsView';
+import { AuthView } from './components/AuthView';
 import { CustomerModal } from './components/CustomerModal';
 import { CustomersView } from './components/CustomersView';
 import { DashboardView } from './components/DashboardView';
@@ -22,12 +28,18 @@ import {
   loadAppData,
   saveAppData,
 } from './storage';
+import { fetchCloudData, saveCloudData, supabase } from './supabase';
 import { AppData, CustomerSubscription, NetflixAccount } from './types';
 import { addDaysISO, todayISO } from './utils';
 
 type Tab = 'dashboard' | 'accounts' | 'customers';
+type SyncStatus = 'loading' | 'syncing' | 'synced' | 'error';
 
 export function App() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('loading');
+
   const [data, setData] = useState<AppData>(() => loadAppData());
   const [tab, setTab] = useState<Tab>('dashboard');
   const [toast, setToast] = useState<string | null>(null);
@@ -46,15 +58,152 @@ export function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const cloudReadyRef = useRef(false);
+  const skipNextCloudSaveRef = useRef(false);
+  const lastSavedJsonRef = useRef('');
 
-  useEffect(() => {
-    saveAppData(data);
-  }, [data]);
-
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // Auth session lifecycle
+  useEffect(() => {
+    let active = true;
+    supabase.auth.getSession().then(({ data: { session: s } }) => {
+      if (!active) return;
+      setSession(s);
+      setAuthLoading(false);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      setAuthLoading(false);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const userId = session?.user?.id;
+
+  const pullFromCloud = useCallback(
+    async (uid: string, notify = false) => {
+      setSyncStatus('syncing');
+      try {
+        const cloudData = await fetchCloudData(uid);
+        if (cloudData) {
+          const serialized = JSON.stringify(cloudData);
+          lastSavedJsonRef.current = serialized;
+          skipNextCloudSaveRef.current = true;
+          setData(cloudData);
+          saveAppData(cloudData);
+        } else {
+          // First-time cloud setup: upload local data so existing records aren't lost
+          const localData = loadAppData();
+          await saveCloudData(uid, localData);
+          lastSavedJsonRef.current = JSON.stringify(localData);
+        }
+        cloudReadyRef.current = true;
+        setSyncStatus('synced');
+        if (notify) showToast('Data berhasil disinkronkan dari cloud.');
+      } catch (err) {
+        console.error('Supabase sync load error:', err);
+        cloudReadyRef.current = true;
+        setSyncStatus('error');
+        if (notify) showToast('Gagal mengambil data dari cloud.');
+      }
+    },
+    [showToast]
+  );
+
+  // Initial cloud fetch & Realtime subscription when signed in
+  useEffect(() => {
+    if (!userId) {
+      cloudReadyRef.current = false;
+      return;
+    }
+
+    pullFromCloud(userId, false);
+
+    const channel = supabase
+      .channel(`netman_store_${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'netman_store',
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload) => {
+          const incoming = (payload.new as { data?: AppData } | null)?.data;
+          if (
+            incoming &&
+            Array.isArray(incoming.accounts) &&
+            Array.isArray(incoming.customers)
+          ) {
+            const serialized = JSON.stringify(incoming);
+            if (serialized === lastSavedJsonRef.current) return;
+            lastSavedJsonRef.current = serialized;
+            skipNextCloudSaveRef.current = true;
+            setData({
+              accounts: incoming.accounts,
+              customers: incoming.customers,
+            });
+            saveAppData(incoming);
+            setSyncStatus('synced');
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [userId, pullFromCloud]);
+
+  // Save locally & sync to Supabase whenever data changes
+  useEffect(() => {
+    saveAppData(data);
+    if (!userId || !cloudReadyRef.current) return;
+
+    if (skipNextCloudSaveRef.current) {
+      skipNextCloudSaveRef.current = false;
+      return;
+    }
+
+    const serialized = JSON.stringify(data);
+    if (serialized === lastSavedJsonRef.current) return;
+
+    let cancelled = false;
+    setSyncStatus('syncing');
+    saveCloudData(userId, data)
+      .then(() => {
+        if (cancelled) return;
+        lastSavedJsonRef.current = serialized;
+        setSyncStatus('synced');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('Supabase save error:', err);
+        setSyncStatus('error');
+        showToast('Gagal menyimpan ke cloud. Cek koneksi / tabel Supabase.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [data, userId, showToast]);
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
+    showToast('Berhasil keluar.');
   };
 
   const handleCopy = async (text: string, label: string) => {
@@ -185,6 +334,21 @@ export function App() {
     setCustomerModalOpen(true);
   };
 
+  if (authLoading) {
+    return (
+      <div className="auth-page">
+        <div style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <RefreshCw size={18} className="spin" />
+          Memuat NetMan...
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <AuthView />;
+  }
+
   const pageMeta: Record<Tab, { title: string; subtitle: string }> = {
     dashboard: {
       title: 'Dashboard Ringkasan',
@@ -202,6 +366,13 @@ export function App() {
         'Cari pelanggan, salin detail login, kirim pengingat WA, dan perpanjang masa aktif.',
     },
   };
+
+  const syncLabel =
+    syncStatus === 'synced'
+      ? 'Cloud Tersinkron'
+      : syncStatus === 'syncing' || syncStatus === 'loading'
+      ? 'Menyinkronkan...'
+      : 'Gagal Sinkron';
 
   return (
     <div className="app-shell">
@@ -249,11 +420,21 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <strong>Backup & Data Lokal</strong>
-          <div style={{ marginBottom: 10 }}>
-            Data tersimpan otomatis di browser Anda.
+          <strong>Sinkronisasi & Backup</strong>
+          <div style={{ marginBottom: 10, wordBreak: 'break-all' }}>
+            {session.user.email}
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <button
+              className="btn btn-sm"
+              onClick={() => userId && pullFromCloud(userId, true)}
+            >
+              <RefreshCw
+                size={13}
+                className={syncStatus === 'syncing' ? 'spin' : ''}
+              />
+              Sinkronkan Sekarang
+            </button>
             <button
               className="btn btn-sm"
               onClick={() => exportAppDataJSON(data)}
@@ -279,6 +460,10 @@ export function App() {
               <RotateCcw size={13} />
               Reset Data Demo
             </button>
+            <button className="btn btn-sm" onClick={handleLogout}>
+              <LogOut size={13} />
+              Keluar
+            </button>
             <input
               ref={fileInputRef}
               type="file"
@@ -299,6 +484,22 @@ export function App() {
 
           <div className="topbar-actions">
             <button
+              type="button"
+              className={`sync-pill ${syncStatus}`}
+              onClick={() => userId && pullFromCloud(userId, true)}
+              title="Klik untuk sinkronisasi ulang dari cloud"
+              style={{ cursor: 'pointer' }}
+            >
+              {syncStatus === 'error' ? (
+                <CloudOff size={14} />
+              ) : syncStatus === 'syncing' || syncStatus === 'loading' ? (
+                <RefreshCw size={14} className="spin" />
+              ) : (
+                <Cloud size={14} />
+              )}
+              {syncLabel}
+            </button>
+            <button
               className="btn"
               onClick={() => {
                 setEditingAccount(null);
@@ -314,6 +515,13 @@ export function App() {
             >
               <Plus size={15} />
               Tambah Pelanggan
+            </button>
+            <button
+              className="btn"
+              onClick={handleLogout}
+              title={`Keluar (${session.user.email})`}
+            >
+              <LogOut size={15} />
             </button>
           </div>
         </header>
